@@ -1,0 +1,559 @@
+---
+title: "ETL Pipeline for Alberta Historical Wildfire Data (2006-2025)"
+subtitle: "GDAA 1001 - Project 1: Building an ETL Pipeline"
+author: "Ryan Best"
+date: "13/11/2026"
+output: html_notebook
+---
+
+### Introduction
+
+This notebook documents an ETL (Extract, Transform, Load) pipeline for the Alberta *Historical wildfire data: 2006 to 2025* data set. This data was taken from the Alberta Open Data portal entirely from code, then cleaned and tidied. Each step along this pipeline will be explained throughout the notebook. There is no need for external resources or data sets.
+
+**Analysis Goal** *Which fuel types and causes are linked to Alberta's largest wildfires (2006-2025), and where in the province do those fires start?*
+
+Every variable that is kept in the final data set helps answer this research question, the rest of the variables were deemed unimportant pertaining to this. The cleaned data set is intended to display concise accurate wildfire data.
+
+This data is from Alberta Forestry and Parks, published on the Alberta Open Data portal under the Open Government Licence - Alberta, accessed on November 5th 2026. The counts quoted in this text were produced when the notebook was written, if the portal updates the file values may change slightly.
+
+### Setting Up Packages
+
+All packages are loaded within this chunk. Packages that are already installed are skipped.
+
+```{r setup}
+# install any packages you don't have yet (packages you already have are skipped)
+pkgs <- c("tidyverse", "here", "janitor", "sf")
+
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
+
+library(tidyverse) # readr, dplyr, tidyr, stringr, lubridate and more
+library(here)      # project-relative file paths
+library(janitor)   # data cleaning helpers
+library(sf)        # vector spatial data
+
+# allow up to 5 minutes for the download (the default is 60 seconds)
+options(timeout = 300)
+```
+
+### 1. Extract
+
+#### 1.1 Data Location and access
+
+**Where it comes from.** I found this data set by searching the Alberta Open Data Catalog for historical wildfire data. The portal publishes this set as a single CSV file, with a PDF data dictionary that describes each of the 50 fields. The resource page is <https://open.alberta.ca/opendata/wildfire-data/resource/80480824-0c50-456c-9723-f9d4fc136141>.
+
+**How the data was accessed** The portal provides a direct link to the CSV, so no account or API key is needed. The notebook reads this data straight from the link into R with `read_csv`. Nothing is downloaded by hand or saved to your computer so anyone can run this notebook as long as they have access to the internet.
+
+**Why this data set** Each row is one wildfire that started inside Alberta's Forest Protection Area, with the latitude and longitude of its ignition point, its final size, the fuel it was burning in, its cause and the land it started on. That is the combination needed for the analysis goal: to explore *what* the biggest fires burned in and were caused by, and *where* they started. Forest fires are an interest of mine which is a large factor as to why I also chose to cover a topic like this. The data set also makes for a suitable projection to maps with the combination of numeric and categorical variables, suiting both maps and graphs.
+
+**How it relates to the analysis goal** The final size and size class is the outcome, fuel type and cause are the explanatory variables, and coordinates, forest area and land origin make it possible to compare *where* large fires start.
+
+```{r extract-url}
+# the portal's public link to the CSV
+data_url <- "https://open.alberta.ca/dataset/a221e7a0-4f46-4be7-9c5a-e29de9a3447e/resource/80480824-0c50-456c-9723-f9d4fc136141/download/fp-historical-wildfire-data-2006-2025.csv"
+```
+
+#### 1.2 Extracting the data
+
+I read every column as text with the `cols(.default = col_character())`. This gives the data to my notebook exactly as the source delivers it, and means each column's type is decided deliberately during the transformation. Because `read_csv()` is given a URL, it fetches the data over the internet, which takes a few seconds. The object `raw_fires` is kept untouched, and all cleaning is done in new objects.
+
+```{r extract-read}
+raw_fires <- read_csv(data_url, col_types = cols(.default = col_character()))
+
+raw_fires
+```
+
+#### 1.3 Checking the data received
+
+This source is a plain CSV link and not an API with a page limit, but it is still important to check what data arrived into the notebook. This can be done easily and prevents errors in future chunks. The checks in the R chunks below confirm that `read_csv()` reported no problems, that the data set is indeed 50 fields of data, and meets the requirements for this project. Along with containing every year from 2006 to 2025 as the website stated, if the data set was cut off due to size or other errors we would not have all these years.
+
+```{r extract-checks}
+# check: read_csv() found no parsing problems (this should be 0)
+nrow(problems(raw_fires))
+
+nrow(raw_fires) # at least 200 rows required
+ncol(raw_fires) # the data dictionary describes 50 fields
+
+# check: all 20 years are present, and none is cut short
+raw_fires %>%
+  count(YEAR)
+```
+
+The data has 27,828 rows and 50 columns at the time of writing, far more than the 200 rows required, and every year from 2006 to 2025 is present with roughly 700 to 2,000 fires. Excluding the ID, year and coordinate columns, there are many more than five true variables. They are a mix of numeric (sizes, temperature, spread rate), categorical (cause, land origin, fire type, fuel type) and date-time fields. These are narrowed down to the ones that serve the analysis goal in Section 2.6.
+
+#### 1.4 Spatial component
+
+The data is not natively spatial. It is a CSV, so it has no geometry and no CRS yet. It meets the **coordinate columns** option: `LATITUDE` and `LONGITUDE` hold the ignition location, which the data dictionary describes as GPS decimal degrees. In Section 2.9 the coordinates are checked and converted to an `sf` object with `st_as_sf()`, which gives the data its geometry and CRS.
+
+The fire number is also a **location key**. Its first letter identifies the forest area where the fire started (for example, C for Calgary and W for Whitecourt, according to the data dictionary). It is used to derive a `forest_area` column, which could be joined to a forest-area boundary layer.
+
+#### 1.5 Binning process
+
+No binning is needed. The data already has a good mix of numeric and categorical variables. The existing `size_class` column (A to E) is itself a binned version of the final fire size.
+
+#### 1.6 Challenges and solutions
+
+* **Making the notebook reproducible for anyone.** The notebook has to run on any computer without a manual step. The portal provides a public link to the CSV, so the notebook reads it directly instead of relying on a local copy.
+* **Reading a large file from a URL.** The file is about 10 MB, and R's default time limit for downloads is 60 seconds. The setup chunk raises it to 300 seconds so that slower connections still work.
+* **Everything arrives as text, and some of it is messy.** Padded labels, blank cells, inconsistent labels and impossible numbers are all hidden in text columns. Reading everything as text means each problem can be found and fixed deliberately.
+* **The file's column names are not quite the dictionary's.** For example, the dictionary calls a field `det_agent_type`, but the file calls it `DETECTION_AGENT_TYPE`. The notebook uses the names in the file.
+
+### 2. Transform
+
+#### 2.1 Error corrections: column names
+
+The names in the file are all capitals. `janitor`'s `clean_names()` converts them to snake case (lower case with underscores), which gives a single naming convention.
+
+```{r transform-names}
+fires_named <- raw_fires %>%
+  clean_names()
+
+names(fires_named)
+```
+
+A few columns are renamed in Section 2.6 so that their names include their units.
+
+#### 2.2 Missing value handling: identifying missing values
+
+The first step is an audit of the raw data. The chunk below counts the `NA`s in all 50 columns of `raw_fires`. `read_csv()` converts empty cells (and cells that contain only spaces) to `NA`, so these are the blank cells in the file.
+
+```{r transform-na-audit}
+raw_fires %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") %>%
+  mutate(pct_missing = round(100 * n_missing / nrow(raw_fires), 1)) %>%
+  filter(n_missing > 0) %>%
+  arrange(desc(n_missing)) %>%
+  print(n = 50)
+```
+
+Of the 50 columns, 34 have blank cells, and the amount varies widely. Columns such as `fire_name`, `industry_identifier` and `first_to_date` are blank for most fires, while `fire_origin` and `first_ex_date` are blank for only a handful. What to do about these is decided in Section 2.7, after working out which blanks are "not applicable" and which are genuinely missing.
+
+Those are the missing values that R already knows about. The harder ones are missing values in disguise.
+
+`read_csv()` already treats empty cells as `NA`, and it trims whitespace around values, so blank cells and whitespace-only cells are missing values. But R treats placeholders such as `"N/A"`, `"Unknown"` or `"-999"` as ordinary values. The code scans every column at once for values that look like placeholders, after using `str_squish()` to remove stray whitespace inside values.
+
+```{r transform-disguised-scan}
+placeholder_pattern <- "^(n/?a|null|none|unknown|undefined|nan|-+|\\.|\\?|-9{3,4})$"
+
+fires_squished <- fires_named %>%
+  mutate(across(where(is.character), str_squish))
+
+fires_squished %>%
+  pivot_longer(everything(), names_to = "column", values_to = "value") %>%
+  filter(str_detect(value, regex(placeholder_pattern, ignore_case = TRUE))) %>%
+  count(column, value)
+```
+
+The scan finds one placeholder: a single full stop (`.`) in 14 cells of `fire_name`. These are converted to `NA` with `na_if()`. Numeric placeholders such as `-999` can't be found this way, because the numbers are still text, so they are checked after the type conversion in Section 2.5.
+
+```{r transform-na-if}
+fires_na <- fires_squished %>%
+  mutate(fire_name = na_if(fire_name, "."))
+
+# check: no placeholders should be left
+fires_na %>%
+  pivot_longer(everything(), names_to = "column", values_to = "value") %>%
+  filter(str_detect(value, regex(placeholder_pattern, ignore_case = TRUE))) %>%
+  nrow()
+```
+
+#### 2.3 Data type adjustments
+
+Every column is currently text. The types come from the data dictionary:
+
+* **Numeric:** the year, all sizes (hectares), the coordinates, spread rate, temperature, humidity, wind speed and distance from water. All of these are converted now, even though only some are kept in Section 2.6, so that the whole file is checked.
+* **Date-times:** `reported_date` is the only date column kept in the final dataset (it gives the month each fire was reported), so it is the one that is converted. The file mixes formats with and without seconds, and with and without a leading zero on the hour (for example `8:00`), so `parse_date_time()` is set to accept both `HMS` and `HM`. These are local Alberta clock times, labelled UTC only to avoid daylight-saving "gaps" that would turn valid times into `NA`.
+* **Categorical columns** stay as text until their labels are cleaned, and then become factors in Section 2.8.
+
+The result is saved as a new object, and the number of `NA`s before and after is compared to confirm that no valid value was lost in conversion.
+
+```{r transform-types}
+num_cols <- c("year", "current_size", "latitude", "longitude", "discovered_size",
+              "assessment_hectares", "fire_spread_rate", "temperature",
+              "relative_humidity", "wind_speed", "fire_fighting_start_size",
+              "distance_from_water_source", "first_bh_size", "first_uc_size",
+              "first_to_size", "first_ex_size_perimeter")
+
+date_cols <- "reported_date"
+
+fires_typed <- fires_na %>%
+  mutate(
+    across(all_of(num_cols), as.numeric),
+    across(all_of(date_cols),
+           ~ parse_date_time(.x, orders = c("Ymd HMS", "Ymd HM"), tz = "UTC", quiet = TRUE))
+  )
+
+# check: converting should not create any new NAs (this should be 0)
+sum(is.na(fires_typed[c(num_cols, date_cols)])) - sum(is.na(fires_na[c(num_cols, date_cols)]))
+
+glimpse(fires_typed)
+```
+
+#### 2.4 Error corrections: inconsistent labels
+
+Next, the distinct values of the categorical columns that matter for the analysis goal are compared with the data dictionary.
+
+```{r transform-labels-look}
+fires_typed %>%
+  select(fire_origin, general_cause, fire_type, fuel_type) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "value") %>%
+  count(column, value) %>%
+  print(n = 100)
+```
+
+Problems found, and the corrections:
+
+* `fire_origin` uses `Indian Reservation`, but the dictionary says `Indian Reserve`. The dictionary's label is used.
+* `fuel_type` uses `C2` and `O1a`, while the dictionary writes `C-2` and `O-1a`. The hyphen is added with `str_replace()`.
+* `fuel_type` also has a few codes the dictionary does not list: `C-6`, `C-7`, `M-3` and `M-4` (32 fires in all). They look like standard codes from the Canadian Forest Fire Behaviour Prediction System, and each starts with the same letter as a documented fuel group, so they are kept and grouped by that letter in Section 2.6.
+
+The other categorical columns (`general_cause`, `fire_type`) have clean, consistent labels that match the dictionary.
+
+```{r transform-labels-fix}
+fires_labels <- fires_typed %>%
+  mutate(
+    fire_origin = case_when(
+      fire_origin == "Indian Reservation" ~ "Indian Reserve",
+      .default = fire_origin
+    ),
+    fuel_type = str_replace(fuel_type, "^([A-Za-z])(\\d)", "\\1-\\2")
+  )
+
+# check: the fuel types should now match the dictionary's style
+count(fires_labels, fuel_type)
+```
+
+The fuel codes now all use the dictionary's hyphenated style (for example `C-2` and `O-1a`), and `fire_origin` uses `Indian Reserve`.
+
+#### 2.5 Error corrections: impossible values and duplicates
+
+Now that the numbers have real types, they can be checked. The checks look for values outside a plausible range, numeric placeholders such as `-999`, and duplicate fires.
+
+```{r transform-range-check}
+# numeric values outside a plausible range
+fires_labels %>%
+  summarise(
+    temp_outside_range   = sum(temperature < -50 | temperature > 44, na.rm = TRUE),
+    negative_spread_rate = sum(fire_spread_rate < 0, na.rm = TRUE),
+    nonpositive_size     = sum(current_size <= 0, na.rm = TRUE),
+    minus_999            = sum(across(all_of(num_cols), ~ .x %in% c(-999, -9999)))
+  )
+```
+
+What these checks show, and the corrections:
+
+* **Temperature.** One reading of 60 °C and one of 45 °C are impossible at an Alberta fire site (the provincial record is about 43 °C), so anything above 44 °C is set to `NA`. The coldest readings, about -39 °C, are plausible for a winter fire, so they are kept.
+* **Fire spread rate.** Twelve rows have `-1`, which a rate in metres per minute cannot be. It looks like a "not recorded" code, so it is set to `NA`.
+* **Fire size** is always positive, and there are no `-999` placeholders in any numeric column.
+
+```{r transform-range-fix}
+fires_valid <- fires_labels %>%
+  mutate(
+    temperature      = if_else(temperature > 44 | temperature < -50, NA_real_, temperature),
+    fire_spread_rate = if_else(fire_spread_rate < 0, NA_real_, fire_spread_rate)
+  )
+
+# check: nothing out of range should be left
+fires_valid %>%
+  summarise(
+    temp_max   = max(temperature, na.rm = TRUE),
+    spread_min = min(fire_spread_rate, na.rm = TRUE)
+  )
+```
+
+Next, duplicates. `get_dupes()` finds exact duplicate rows, and the same function can check whether one fire appears twice. Fire numbers restart each year, so a fire is identified by its year *and* its fire number together.
+
+```{r transform-dupes}
+# exact duplicate rows
+fires_valid %>%
+  get_dupes() %>%
+  nrow()
+
+# the same fire (year + fire number) appearing more than once
+fires_valid %>%
+  get_dupes(year, fire_number) %>%
+  nrow()
+```
+
+Neither check finds any duplicates, so nothing needs to be removed. Because `fire_number` alone repeats across years, a unique `fire_id` is created from the year and fire number in Section 2.6.
+
+#### 2.6 Row and column selection
+
+The analysis goal is about which **fuel types and causes** go with the **largest fires**, and **where** those fires start. Rows and columns are selected with that in mind.
+
+**Rows removed:**
+
+* Fires with a missing `fire_origin` (12 rows). Land ownership is one of the grouping variables, and with so few rows affected there is no reason to guess it.
+* Fires whose `general_cause` is `Under Investigation`. The data dictionary says this is a temporary placeholder, not a real cause, and cause is central to the analysis goal.
+
+**Columns kept, and why:**
+
+| Group | Columns | Why |
+|---|---|---|
+| Identifiers | `fire_id`, `fire_number` | Unique key for each fire |
+| **Size (the outcome)** | `final_size_ha`, `size_class` | What I want to explain |
+| **Fuel** | `fuel_type`, `fuel_group` | The main explanatory variable |
+| **Cause** | `general_cause`, `cause_group` | The second explanatory variable |
+| **Where** | `latitude`, `longitude`, `forest_area`, `fire_origin` | Mapping, and comparing regions and land types |
+| **When** | `fire_year`, `report_month` | Seasonal and yearly patterns |
+| Fire behaviour and conditions | `fire_type`, `temperature_c`, `spread_rate_m_min` | Whether crown fires, hot days and fast spread go with big fires |
+
+**Columns dropped, and why:**
+
+* **Wind speed, wind direction and relative humidity**, plus weather conditions and slope position. They are not part of the analysis goal, and they are missing for about one in ten fires.
+* `fire_name` (almost entirely blank, because only fires of provincial significance are named).
+* `industry_identifier`, `responsible_group`, `activity_class` and `true_cause`. They only apply to certain causes (for example, the industry identifier is only used for the Government and Other Industry causes), so their blanks mean "not applicable" (see Section 2.7). `general_cause` already covers cause.
+* The detection, dispatch and firefighting timeline columns, the size-at-assessment, extinguishment and other dates, and `initial_action_by`. They describe the response to a fire, not the fire itself.
+
+**New columns created:**
+
+* `fire_id`: year + fire number, because fire numbers restart each year.
+* `forest_area`: from the first letter of the fire number, using the dictionary's lookup.
+* `report_month`: an ordered factor from `reported_date`, which has no missing values.
+* `fuel_group`: the dictionary groups the fuel codes into Coniferous (C), Mixedwood (M), Deciduous (D), Slash (S) and Grass (O). Grouping gives about five categories to compare in a graph, instead of 15 fuel codes.
+* `cause_group`: Lightning, Human-caused (every cause except lightning that involves people or their equipment), or Other / undetermined (`Undetermined`, `Restart` and `Prescribed Fire`). This gives a simple natural-versus-human comparison.
+
+Some columns are also renamed so that their names carry their units.
+
+```{r transform-select}
+forest_areas <- c(C = "Calgary", E = "Edson", H = "High Level", G = "Grande Prairie",
+                  L = "Lac La Biche", M = "Fort McMurray", P = "Peace River",
+                  R = "Rocky", S = "Slave Lake", W = "Whitecourt")
+
+fires_selected <- fires_valid %>%
+  filter(!is.na(fire_origin), general_cause != "Under Investigation") %>%
+  mutate(
+    fire_id      = str_c(year, fire_number, sep = "_"),
+    forest_area  = unname(forest_areas[str_sub(fire_number, 1, 1)]),
+    report_month = month(reported_date, label = TRUE),
+    fuel_group   = case_when(
+      str_sub(fuel_type, 1, 1) == "C" ~ "Coniferous",
+      str_sub(fuel_type, 1, 1) == "M" ~ "Mixedwood",
+      str_sub(fuel_type, 1, 1) == "D" ~ "Deciduous",
+      str_sub(fuel_type, 1, 1) == "S" ~ "Slash",
+      str_sub(fuel_type, 1, 1) == "O" ~ "Grass",
+      .default = NA_character_
+    ),
+    cause_group  = case_when(
+      general_cause == "Lightning" ~ "Lightning",
+      general_cause %in% c("Undetermined", "Restart", "Prescribed Fire") ~ "Other / undetermined",
+      .default = "Human-caused"
+    )
+  ) %>%
+  select(
+    fire_id, fire_number, fire_year = year,
+    final_size_ha = current_size, size_class,
+    fuel_type, fuel_group,
+    general_cause, cause_group,
+    forest_area, fire_origin, report_month,
+    fire_type, temperature_c = temperature, spread_rate_m_min = fire_spread_rate,
+    latitude, longitude
+  )
+
+# how many rows were removed, and how many columns are left?
+nrow(fires_valid) - nrow(fires_selected)
+ncol(fires_selected)
+
+# check: every fire number maps to a forest area, and fire_id is unique
+sum(is.na(fires_selected$forest_area))
+n_distinct(fires_selected$fire_id) == nrow(fires_selected)
+
+# check: the new groups line up with the original columns
+fires_selected %>% count(fuel_group, fuel_type) %>% print(n = 30)
+fires_selected %>% count(cause_group, general_cause)
+```
+
+The filter removes 76 rows: 12 with no `fire_origin` and 67 that are `Under Investigation` (three fires are both). That leaves 27,752 fires and 17 columns. Every fire number maps to a forest area, `fire_id` is unique, and each fuel group and cause group contains only the codes it should.
+
+#### 2.7 Missing value handling: strategy
+
+The first step is to count what is still missing, and where.
+
+```{r transform-na-count}
+fires_selected %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") %>%
+  filter(n_missing > 0) %>%
+  arrange(desc(n_missing))
+```
+
+Five columns still have missing values: `fuel_type` and `fuel_group` (7,754 each), `temperature_c` (2,927), `spread_rate_m_min` (2,868) and `fire_type` (2,651). `fuel_group` is derived from `fuel_type`, so it is blank for the same fires.
+
+##### Missing, or not applicable?
+
+Before deciding anything, the question is whether these values are really missing, or whether they do not apply. Several of the dropped columns are "not applicable" rather than missing. A lightning fire has no responsible group and no industry, and a fire that was never turned over to another agency has no turned-over date. Those columns are dropped, so there is no temptation to fill them in.
+
+The four kept columns that have blanks (`fuel_type`, `fire_type`, `temperature_c` and `spread_rate_m_min`) are different. Every fire burns in some fuel, in some way, at some temperature, so these values did exist at the fire, but weren't recorded. They are genuinely missing, and not "not applicable".
+
+##### Why are they missing?
+
+Before choosing a strategy, it is worth finding out whether the gaps follow a pattern.
+
+```{r transform-na-pattern}
+fires_selected %>%
+  group_by(size_class) %>%
+  summarise(
+    fires              = n(),
+    pct_no_fuel        = round(100 * mean(is.na(fuel_type)), 1),
+    pct_no_fire_type   = round(100 * mean(is.na(fire_type)), 1),
+    pct_no_temperature = round(100 * mean(is.na(temperature_c)), 1),
+    pct_no_spread_rate = round(100 * mean(is.na(spread_rate_m_min)), 1)
+  )
+
+fires_selected %>%
+  group_by(fire_year) %>%
+  summarise(fires = n(), pct_no_fuel = round(100 * mean(is.na(fuel_type)), 1),
+            pct_no_temperature = round(100 * mean(is.na(temperature_c)), 1))
+```
+
+There is a strong pattern, so these values are not missing completely at random. Almost all of the missing values are on the smallest fires (class A, 0.1 ha or less). About 40% of class A fires have no fuel type, but only about 1% of the largest fires (class E) do. Fire type, temperature and spread rate show the same pattern: they are missing for roughly 15% of class A fires and almost never for larger fires. This is missing at random: the gaps depend on something visible in the data (the fire's size). It matters for the analysis goal, because the **large fires are almost always fully recorded**, and the gaps are in the tiny fires. A plausible reason is that tiny fires are often put out quickly, before a full assessment is completed, but the data does not say so.
+
+##### Drop, keep or fill in?
+
+Dropping every row with a missing value would remove about 40% of the class A fires and bias the data towards larger fires, so rows are not dropped. Each type of column gets its own approach:
+
+* **Numeric readings** (`temperature_c`, `spread_rate_m_min`): they are filled in with the **median** of the column. A median is not pulled around by extreme values, which matters because spread rate has a few very large values.
+* **Categorical columns** (`fuel_type`, `fuel_group` and `fire_type`): These are not filled in with the most common value. About 7,750 fires have no fuel type, and replacing them all with the mode would invent thousands of "C-2" fires, which is a central variable in the analysis goal. Instead they are labelled `"Not recorded"`, which keeps them as a visible category that can be included or excluded in later analysis.
+* A logical column, **`conditions_imputed`**, is `TRUE` for every row where `temperature_c` or `spread_rate_m_min` was filled in, so that real and filled-in values can always be told apart.
+
+Median replacement is used instead of KNN imputation because only two numeric columns need it, and a median is simple, transparent and quick to run on nearly 28,000 rows.
+
+```{r transform-impute}
+fires_imputed <- fires_selected %>%
+  mutate(
+    conditions_imputed = is.na(temperature_c) | is.na(spread_rate_m_min),
+    across(c(temperature_c, spread_rate_m_min),
+           ~ replace_na(.x, median(.x, na.rm = TRUE))),
+    across(c(fuel_type, fuel_group, fire_type), ~ replace_na(.x, "Not recorded"))
+  )
+
+# how many rows had a number filled in?
+sum(fires_imputed$conditions_imputed)
+mean(fires_imputed$conditions_imputed)
+
+# check: nothing should be missing now
+fires_imputed %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") %>%
+  filter(n_missing > 0)
+```
+
+A temperature or spread rate was filled in for 2,957 fires (10.7%), and no missing values remain. The medians used were 19 °C for temperature and 0 m/min for spread rate. The spread rate median is 0 because at least half of the recorded fires were not spreading when they were assessed, and the gaps are almost all on the smallest fires, so 0 is a reasonable fill value.
+
+Imputing with a median makes the data look slightly less variable than it really is, so any analysis that depends on how much temperature or spread rate varies should use only the rows where `conditions_imputed` is `FALSE`.
+
+#### 2.8 Data type adjustments: factors
+
+The categorical columns become factors. `size_class` is given its natural order (A < B < C < D < E). A factor stores a fixed set of categories, which suits these columns and means graphs and summaries in Project 2 will group and order them correctly. `report_month` is already an ordered factor from Section 2.6, and `conditions_imputed` is logical.
+
+```{r transform-factors}
+fires_final <- fires_imputed %>%
+  mutate(
+    size_class = factor(size_class, levels = LETTERS[1:5], ordered = TRUE),
+    across(c(forest_area, fire_origin, general_cause, cause_group,
+             fuel_type, fuel_group, fire_type), factor)
+  )
+```
+
+#### 2.9 Spatial structure
+
+The data has coordinate columns, so before converting it they are checked for errors: missing values, swapped latitude and longitude, and values outside a plausible range. Alberta lies between about 49 and 60 degrees north, and between about 110 and 120 degrees west.
+
+```{r transform-coord-check}
+fires_final %>%
+  summarise(
+    n_missing_coords   = sum(is.na(latitude) | is.na(longitude)),
+    lat_min = min(latitude), lat_max = max(latitude),
+    lon_min = min(longitude), lon_max = max(longitude),
+    # latitude should be positive (north) and longitude negative (west)
+    n_possibly_swapped = sum(latitude < 0 | longitude > 0 | abs(latitude) > 90),
+    n_outside_alberta  = sum(latitude < 48.9 | latitude > 60.1 | longitude < -120.1 | longitude > -109.9)
+  )
+```
+
+All coordinates are present, they fall inside Alberta, and none look swapped. The data dictionary describes them as GPS decimal degrees, so the CRS is WGS 84, **EPSG:4326**. In `st_as_sf()`, `coords` takes x first and then y, which means longitude first and then latitude. The latitude and longitude columns are kept (`remove = FALSE`) so that they are still available for tables and plots.
+
+```{r transform-sf}
+wildfires_clean <- fires_final %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE)
+
+# check: one point per fire, with the CRS I expect
+nrow(wildfires_clean) == nrow(fires_final)
+st_crs(wildfires_clean)$epsg
+
+# check: every geometry is valid
+all(st_is_valid(wildfires_clean))
+```
+
+Every geometry is valid, and the CRS is the one expected.
+
+For distance or area calculations, the points can be transformed to a projected CRS for Alberta, such as EPSG:3400 (NAD83 / Alberta 10-TM Forest), with `st_transform()`.
+
+##### Location key
+
+The fire number is the data's location key. Before relying on `forest_area`, which is derived from it, the key is checked to make sure it is clean and consistent. According to the data dictionary, a fire number is one capital letter for the forest area, then `WF`, then three digits (for example `CWF001`). The check also confirms that there is no stray whitespace or lower-case text, and that every key matched a forest area.
+
+```{r transform-key-check}
+key_pattern <- "^[CEHGLMPRSW]WF\\d{3}$"
+
+fires_final %>%
+  summarise(
+    n_bad_format     = sum(!str_detect(fire_number, key_pattern)),
+    n_untrimmed      = sum(fire_number != str_squish(fire_number)),
+    n_not_upper      = sum(fire_number != str_to_upper(fire_number)),
+    n_no_forest_area = sum(is.na(forest_area))
+  )
+
+fires_final %>%
+  count(forest_area)
+```
+
+Every key has the correct format, none have stray spaces or lower-case letters, and every fire maps to one of the 10 forest areas. The key is therefore clean enough to be joined to a forest-area boundary layer by `forest_area` without errors.
+
+#### 2.10 Merging and joining rationale
+
+**Not applicable.** This pipeline uses a single dataset, and every column needed is already in it. The coordinates give each fire a location, so no boundary layer is needed for mapping the points. No tables are joined, so there are no join types or keys to document and no unmatched records to check for. If a forest-area boundary layer were added, the cleaned `forest_area` column (Section 2.9) would be the key to join on. A `left_join()` starting from the fires would keep every fire, and `anti_join()` would then check for fires that failed to match.
+
+#### 2.11 Tidy data format
+
+* **Each variable has its own column.** Sizes, fuel, cause and fire conditions are separate columns, and there are no combined columns (for example, no single "cause and activity" column).
+* **Each observation has its own row.** One row is one wildfire, identified uniquely by `fire_id`.
+* **Each value has its own cell.** No cell holds more than one value.
+
+```{r transform-tidy-check}
+# check: fire_id uniquely identifies each row, and no row is repeated
+n_distinct(wildfires_clean$fire_id) == nrow(wildfires_clean)
+sum(duplicated(st_drop_geometry(wildfires_clean)))
+
+# check: no text column holds several values in one cell (separated by ; or |)
+wildfires_clean %>%
+  st_drop_geometry() %>%
+  select(where(~ is.character(.x) || is.factor(.x))) %>%
+  mutate(across(everything(), as.character)) %>%
+  summarise(across(everything(), ~ sum(str_detect(.x, "[;|]"), na.rm = TRUE))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "multi_value_cells") %>%
+  filter(multi_value_cells > 0)
+```
+
+`fire_id` is unique, no row is repeated, and the last table is empty, which means no column holds more than one value in a cell. The data meets all three tidy rules.
+
+#### 2.12 Final dataset
+
+`wildfires_clean` is the final cleaned dataset. It is an `sf` object of points (one for each wildfire's ignition location) in EPSG:4326, built for the analysis goal in the introduction: which fuel types and causes go with the largest fires, and where those fires start. No supporting boundary layer is used, so it is the only final object. Nothing is missing in it. Values that were not recorded are labelled `"Not recorded"` (fuel and fire type), and filled-in temperatures and spread rates are flagged by `conditions_imputed`.
+
+```{r final-glimpse}
+glimpse(wildfires_clean)
+```
+
+A quick plot of the geometry confirms that the points have the shape of the province:
+
+```{r transform-plot}
+plot(st_geometry(wildfires_clean), axes = TRUE, pch = 20, cex = 0.2)
+```
+
+
+
+### 3. Use of Generative AI
+
+I used Claude (Anthropic) to help plan the structure of this notebook and to look for data-quality problems in the data (for example, the `-1` spread rates and the impossible temperatures). I ran every chunk from a clean R session (Session > Restart R, then Run > Run All), checked the row counts against the portal's data, checked the output of each cleaning step, and rewrote the explanations in my own words.
